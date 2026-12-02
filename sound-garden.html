@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sound Garden</title>
+<style>
+  :root { --bg:#0b0b1a; --fg:#e8e8f5; --muted:#9a9ab8; color-scheme: dark; }
+  html, body { height:100%; margin:0; background:var(--bg); color:var(--fg);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif; overflow:hidden; }
+  #bg { position:fixed; inset:-10%; will-change:transform; animation:drift 26s ease-in-out infinite alternate;
+    background:
+      radial-gradient(40vmax 40vmax at 20% 30%, rgba(0,220,255,.16), transparent 70%),
+      radial-gradient(45vmax 45vmax at 80% 70%, rgba(190,60,255,.18), transparent 70%),
+      radial-gradient(35vmax 35vmax at 60% 20%, rgba(255,40,180,.12), transparent 70%); }
+  @keyframes drift { from { transform:translate3d(-4%,-3%,0) scale(1.05); } to { transform:translate3d(4%,3%,0) scale(1.15); } }
+  canvas { position:fixed; inset:0; width:100%; height:100%; touch-action:none; }
+  #hint { position:fixed; left:0; right:0; bottom:calc(env(safe-area-inset-bottom,0px) + 14px);
+    text-align:center; font-size:14px; color:var(--muted); pointer-events:none; transition:opacity 1s; padding:0 16px; }
+  #bar { position:fixed; top:calc(env(safe-area-inset-top,0px) + 12px); left:12px; right:12px; display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+  #bar button {
+    background:rgba(255,255,255,.08); color:var(--fg); border:1px solid rgba(255,255,255,.2);
+    border-radius:999px; padding:8px 14px; font-size:14px; cursor:pointer; }
+  #bar button { transition: all .3s ease; }
+  #bar button:hover { border-color:#00f0ff; box-shadow:0 0 12px rgba(0,240,255,.55); }
+  #bar button.on { border-color:#ff2ee6; box-shadow:0 0 14px rgba(255,46,230,.6); color:#fff; background:rgba(255,255,255,.22); }
+</style>
+</head>
+<body>
+<div id="bg"></div>
+<canvas id="c"></canvas>
+<div id="bar"><button id="focus">🎧 Focus</button><button id="relax">🌙 Relax</button><button id="song">🎲 Random song</button><button id="dream">✨ Dream mode</button></div>
+<div id="hint">Tap, click or drag anywhere to play. Keys A–L work too.</div>
+
+<script>
+// ---------- 1. SET UP THE CANVAS ----------
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+let W, H;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);  // capped for speed
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---------- 2. SOUND ----------
+// A pentatonic scale: every note sounds good with every other note,
+// so you can't play anything "wrong".
+const SCALE = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21]; // semitones above middle C
+const NOTES = SCALE.length;
+let audio, master;
+
+function startAudio() {
+  if (audio) return;
+  audio = new (window.AudioContext || window.webkitAudioContext)();
+  master = audio.createGain();
+  master.gain.value = 0.5;
+  // A little echo makes everything feel dreamy
+  const delay = audio.createDelay();
+  delay.delayTime.value = 0.32;
+  const feedback = audio.createGain();
+  feedback.gain.value = 0.35;
+  delay.connect(feedback); feedback.connect(delay);
+  master.connect(audio.destination);
+  master.connect(delay); delay.connect(audio.destination);
+}
+
+function playNote(i) {
+  startAudio();
+  if (audio.state === "suspended") audio.resume();
+  const freq = 261.63 * Math.pow(2, SCALE[i] / 12);
+  const now = audio.currentTime;
+  const osc = audio.createOscillator();
+  const gain = audio.createGain();
+  osc.type = "triangle";            // try "sine", "square", "sawtooth"!
+  osc.frequency.value = freq;
+  gain.gain.setValueAtTime(0, now);
+  gain.gain.linearRampToValueAtTime(0.35, now + 0.02);   // quick fade in
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 1.6); // slow fade out
+  osc.connect(gain); gain.connect(master);
+  osc.start(now); osc.stop(now + 1.7);
+}
+
+// ---------- 3. ART ----------
+// Pre-draw one soft glowing dot per color, then stamp it where needed.
+// Stamping a ready-made image is far cheaper than blur effects, so no lag.
+const sprites = {};
+function glow(hue) {
+  hue = Math.round(hue / 5) * 5;
+  if (sprites[hue]) return sprites[hue];
+  const c = document.createElement("canvas");
+  c.width = c.height = 64;
+  const g = c.getContext("2d");
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, "hsla(" + hue + ",100%,92%,1)");
+  grad.addColorStop(0.3, "hsla(" + hue + ",100%,62%,0.7)");
+  grad.addColorStop(1, "hsla(" + hue + ",100%,50%,0)");
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  return (sprites[hue] = c);
+}
+function stamp(x, y, size, hue, alpha) {
+  if (alpha <= 0.01) return;
+  ctx.globalAlpha = Math.min(1, alpha);
+  ctx.drawImage(glow(hue), x - size / 2, y - size / 2, size, size);
+  ctx.globalAlpha = 1;
+}
+
+const ease = t => 1 - Math.pow(1 - t, 3);   // fast start, soft landing
+const flashes = [], rings = [], sparks = [];
+
+// One "pop" = a bright flash + two shockwave rings + streaking sparks + slow twinkles
+function bloom(x, y, i) {
+  const hue = 180 + (i / (NOTES - 1)) * 170;   // neon sweep: cyan to hot pink
+  const size = 80 + (1 - y / H) * 110;         // higher on screen = bigger pop
+  flashes.push({ x, y, hue, p: 0, size });
+  rings.push({ x, y, hue, p: 0, size, w: 3, rate: 1 / 40 });
+  rings.push({ x, y, hue: hue + 30, p: -0.15, size: size * 0.6, w: 2, rate: 1 / 40 }); // delayed echo
+  const n = 16;
+  for (let k = 0; k < n; k++) {
+    const a = (k / n) * Math.PI * 2 + Math.random() * 0.3;
+    const v = size * 0.07 * (0.45 + Math.random() * 0.75);
+    sparks.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 1,
+      decay: 0.014 + Math.random() * 0.012, hue: hue + Math.random() * 50 - 25, twinkle: false });
+  }
+  for (let k = 0; k < 6; k++) {
+    const a = Math.random() * Math.PI * 2, v = size * 0.025 * (0.4 + Math.random());
+    sparks.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 1,
+      decay: 0.008 + Math.random() * 0.006, hue: hue + Math.random() * 40 - 20, twinkle: true, ph: Math.random() * 6 });
+  }
+  if (sparks.length > 450) sparks.splice(0, sparks.length - 450);
+}
+
+function trigger(x, y) {
+  const i = Math.min(NOTES - 1, Math.floor((x / W) * NOTES)); // left to right = low to high
+  playNote(i);
+  bloom(x, y, i);
+  document.getElementById("hint").style.opacity = 0;
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(2.5, (now - last) / 16.67 || 1);   // keeps motion smooth even if a frame is late
+  last = now;
+
+  // Fade the previous frame a little: this is what leaves soft trails
+  ctx.globalCompositeOperation = "destination-out";
+  ctx.fillStyle = "rgba(0,0,0," + Math.min(0.6, 0.18 * dt) + ")";
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = "lighter";
+
+  for (let n = flashes.length - 1; n >= 0; n--) {      // the bright "pop" at the center
+    const f = flashes[n];
+    f.p += dt / 16;
+    if (f.p >= 1) { flashes.splice(n, 1); continue; }
+    const a = Math.pow(1 - f.p, 2);
+    stamp(f.x, f.y, f.size * (0.8 + 1.8 * ease(f.p)), f.hue, a);
+    ctx.fillStyle = "rgba(255,255,255," + a + ")";
+    ctx.beginPath(); ctx.arc(f.x, f.y, 3 + 9 * (1 - f.p), 0, 6.283); ctx.fill();
+  }
+
+  for (let n = rings.length - 1; n >= 0; n--) {        // expanding shockwaves
+    const r = rings[n];
+    r.p += dt * r.rate;
+    if (r.p >= 1) { rings.splice(n, 1); continue; }
+    if (r.p < 0) continue;
+    const a = Math.pow(1 - r.p, 1.5), w = r.w * (1 - r.p) + 0.5;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.size * ease(r.p), 0, 6.283);
+    ctx.strokeStyle = "hsla(" + r.hue + ",100%,65%," + a * 0.25 + ")"; ctx.lineWidth = w * 4; ctx.stroke(); // soft halo
+    ctx.strokeStyle = "hsla(" + r.hue + ",100%,75%," + a + ")"; ctx.lineWidth = w; ctx.stroke();           // bright edge
+  }
+
+  const fr = Math.pow(0.92, dt);
+  ctx.lineCap = "round";
+  for (let n = sparks.length - 1; n >= 0; n--) {       // streaks and twinkles
+    const s = sparks[n];
+    s.life -= s.decay * dt;
+    if (s.life <= 0) { sparks.splice(n, 1); continue; }
+    s.vx *= fr; s.vy = s.vy * fr + 0.03 * dt;
+    s.x += s.vx * dt; s.y += s.vy * dt;
+    if (s.twinkle) {
+      const tw = 0.5 + 0.5 * Math.sin(now / 90 + s.ph);
+      stamp(s.x, s.y, 6 + 14 * tw * s.life, s.hue, s.life);
+    } else {
+      ctx.strokeStyle = "hsla(" + s.hue + ",100%,70%," + s.life + ")";
+      ctx.lineWidth = 0.8 + 2.4 * s.life;
+      ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x - s.vx * 3, s.y - s.vy * 3); ctx.stroke();
+      stamp(s.x, s.y, 6 + 10 * s.life, s.hue, s.life);
+    }
+  }
+  ctx.globalCompositeOperation = "source-over";
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ---------- 4. CONTROLS ----------
+let down = false, lastDrag = 0;
+canvas.addEventListener("pointerdown", e => { down = true; trigger(e.clientX, e.clientY); });
+canvas.addEventListener("pointermove", e => {
+  const t = performance.now();
+  if (down && t - lastDrag > 110) { lastDrag = t; trigger(e.clientX, e.clientY); }
+});
+window.addEventListener("pointerup", () => down = false);
+
+// Keyboard: A S D F G H J K L ; play the 10 notes
+const KEYS = "asdfghjkl;";
+window.addEventListener("keydown", e => {
+  if (e.repeat) return;
+  const i = KEYS.indexOf(e.key.toLowerCase());
+  if (i >= 0) bloom(((i + 0.5) / NOTES) * W, H * (0.3 + Math.random() * 0.4), i), playNote(i);
+});
+
+// Dream mode: the garden plays itself
+let dreamTimer = null;
+const dreamBtn = document.getElementById("dream");
+dreamBtn.addEventListener("click", () => {
+  if (dreamTimer) { clearInterval(dreamTimer); dreamTimer = null; dreamBtn.classList.remove("on"); return; }
+  dreamBtn.classList.add("on");
+  dreamTimer = setInterval(() => trigger(Math.random() * W, Math.random() * H), 520);
+});
+// Random song: builds a melody by "walking" up and down the scale
+let songTimer = null;
+const songBtn = document.getElementById("song");
+const clampNote = n => Math.max(0, Math.min(NOTES - 1, n));
+
+function composeSong() {
+  // A short motif of 8 steps. null means a rest (silence).
+  let note = 2 + Math.floor(Math.random() * 5);
+  const motif = [];
+  for (let s = 0; s < 8; s++) {
+    if (Math.random() < 0.2) { motif.push(null); continue; }
+    note = clampNote(note + Math.floor(Math.random() * 5) - 2); // small steps sound melodic
+    motif.push(note);
+  }
+  // Same idea with a few notes nudged, so the repeat feels familiar but fresh
+  const variation = motif.map(n =>
+    n !== null && Math.random() < 0.3 ? clampNote(n + (Math.random() < 0.5 ? -1 : 1)) : n);
+  // Structure: A A B A, then finish on the home note
+  return [...motif, ...motif, ...variation, ...motif, 0];
+}
+
+function stopSong() {
+  clearInterval(songTimer); songTimer = null;
+  songBtn.classList.remove("on");
+  songBtn.textContent = "🎲 Random song";
+}
+
+songBtn.addEventListener("click", () => {
+  if (songTimer) { stopSong(); return; }
+  const song = composeSong();
+  const bpm = 90 + Math.floor(Math.random() * 60);   // random tempo
+  const stepMs = 60000 / bpm / 2;                    // each step is an eighth note
+  let step = 0;
+  songBtn.classList.add("on");
+  songBtn.textContent = "⏹ Stop";
+  document.getElementById("hint").style.opacity = 0;
+  songTimer = setInterval(() => {
+    if (step >= song.length) { stopSong(); return; }
+    const n = song[step++];
+    if (n === null) return;
+    playNote(n);
+    bloom(((n + 0.5) / NOTES) * W, H * (0.25 + Math.random() * 0.5), n);
+  }, stepMs);
+});
+// ---------- 5. CALM BEAT MODES (Focus + Relax) ----------
+// These run on a steady clock and loop forever until you press stop.
+let modeTimer = null, modeName = null, nextTime = 0, stepIdx = 0;
+let noiseBuf = null, wet = null, dry = null;
+const modeBtns = { focus: document.getElementById("focus"), relax: document.getElementById("relax") };
+const LABELS = { focus: "🎧 Focus", relax: "🌙 Relax" };
+const STOP = { focus: "⏹ Focus", relax: "⏹ Relax" };
+const BPM = { focus: 72, relax: 56 };
+
+// Chords as semitones above C. Each mode cycles through 4 soft, dreamy chords.
+const CHORDS = {
+  focus: [[-3,0,4,7], [-7,-3,0,4], [0,4,7,11], [-5,-1,2,4]],
+  relax: [[0,4,7,11,14], [-3,0,4,7,11], [-7,-3,0,4,7], [-5,-1,2,4]]
+};
+
+const midi = (semis, base = 261.63) => base * Math.pow(2, semis / 12);
+
+function makeNoise() {            // a second of random static: raw material for hats and waves
+  if (noiseBuf) return;
+  noiseBuf = audio.createBuffer(1, audio.sampleRate, audio.sampleRate);
+  const d = noiseBuf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+}
+
+function env(g, t, peak, attack, release) {   // fade in, then fade out
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(peak, t + attack);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + attack + release);
+}
+
+function later(t, fn) { setTimeout(fn, Math.max(0, (t - audio.currentTime) * 1000)); }
+
+function pulse() {                // a slow glowing ring in the middle on every kick
+  rings.push({ x: W / 2, y: H / 2, hue: modeName === "relax" ? 300 : 185, p: 0, size: Math.min(W, H) * 0.45, w: 4, rate: 1 / 110 });
+}
+
+function kick(t, vol) {          // a sine wave that quickly drops in pitch = a soft thump
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.frequency.setValueAtTime(130, t);
+  o.frequency.exponentialRampToValueAtTime(45, t + 0.12);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+  o.connect(g); g.connect(dry); o.start(t); o.stop(t + 0.5);
+}
+
+function hit(t, vol, freq, dur, type) {   // filtered noise = hats, snares, brushes
+  const s = audio.createBufferSource(); s.buffer = noiseBuf;
+  const f = audio.createBiquadFilter(); f.type = type; f.frequency.value = freq;
+  const g = audio.createGain();
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  s.connect(f); f.connect(g); g.connect(dry);
+  s.start(t, Math.random() * 0.5); s.stop(t + dur + 0.05);
+}
+
+function padChord(t, notes, attack, release, vol) {   // warm, slow chord
+  notes.forEach(n => {
+    [-4, 4].forEach(detune => {   // two slightly detuned oscillators sound wide and warm
+      const o = audio.createOscillator(), f = audio.createBiquadFilter(), g = audio.createGain();
+      o.type = "sawtooth"; o.frequency.value = midi(n); o.detune.value = detune;
+      f.type = "lowpass"; f.frequency.value = 700;   // softens the buzzy edge
+      env(g, t, vol, attack, release);
+      o.connect(f); f.connect(g); g.connect(wet);
+      o.start(t); o.stop(t + attack + release + 0.1);
+    });
+  });
+}
+
+function softNote(t, i, vol, dur) {   // a gentle bell plus a bloom of light
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = "sine"; o.frequency.value = midi(SCALE[i], 523.25);
+  env(g, t, vol, 0.01, dur);
+  o.connect(g); g.connect(wet); o.start(t); o.stop(t + dur + 0.1);
+  later(t, () => bloom(((i + 0.5) / NOTES) * W, H * (0.3 + Math.random() * 0.4), i));
+}
+
+function swell(t) {               // slow ocean-wave whoosh
+  const s = audio.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
+  const f = audio.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 450;
+  const g = audio.createGain();
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.05, t + 4);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 9);
+  s.connect(f); f.connect(g); g.connect(dry); s.start(t); s.stop(t + 9.5);
+}
+
+// Each "step" is an eighth note. 8 steps = 1 bar.
+function scheduleStep(name, step, t) {
+  const inBar = step % 8, bar = Math.floor(step / 8);
+  const chord = CHORDS[name][Math.floor(bar / 2) % 4];   // new chord every 2 bars
+
+  if (name === "focus") {
+    // Steady lo-fi groove: predictable and repetitive so your mind can tune it out
+    const tt = t + (inBar % 2 ? 0.03 : 0);                // tiny swing = relaxed feel
+    if (inBar === 0 || inBar === 3 || (inBar === 6 && bar % 2)) { kick(tt, inBar === 0 ? 0.7 : 0.45); later(tt, pulse); }
+    if (inBar === 2 || inBar === 6) hit(tt, 0.2, 1800, 0.14, "bandpass");   // soft snare
+    hit(tt, inBar % 2 ? 0.06 : 0.035, 7000, 0.04, "highpass");            // hi-hat
+    if (inBar === 0 && bar % 2 === 0) padChord(t, chord, 0.6, 6, 0.035);
+    if (inBar !== 0 && Math.random() < 0.2) softNote(t, Math.floor(Math.random() * 6), 0.14, 1.8);
+  } else {
+    // Relax: slower, softer, more space. Just a heartbeat-like thump and brushes.
+    if (inBar === 0) { kick(t, 0.3); later(t, pulse); }
+    if (inBar === 2 || inBar === 6) hit(t, 0.04, 6000, 0.25, "highpass");
+    if (inBar === 0 && bar % 2 === 0) { padChord(t, chord, 3, 7, 0.04); swell(t); }
+    if (Math.random() < 0.16) softNote(t, Math.floor(Math.random() * 6), 0.12, 3.2);
+  }
+}
+
+function stopMode() {
+  if (!modeTimer) return;
+  clearInterval(modeTimer); modeTimer = null;
+  const t = audio.currentTime;
+  [wet, dry].forEach(n => {         // fade everything out gently instead of cutting off
+    n.gain.cancelScheduledValues(t);
+    n.gain.setValueAtTime(n.gain.value, t);
+    n.gain.linearRampToValueAtTime(0, t + 1.2);
+    setTimeout(() => n.disconnect(), 1500);
+  });
+  for (const k in modeBtns) { modeBtns[k].classList.remove("on"); modeBtns[k].textContent = LABELS[k]; }
+  modeName = null;
+}
+
+function startMode(name) {
+  const same = modeName === name;
+  stopMode();
+  if (same) return;                 // pressing the active button just stops it
+  if (songTimer) stopSong();
+  startAudio();
+  if (audio.state === "suspended") audio.resume();
+  makeNoise();
+  wet = audio.createGain(); wet.connect(master);              // goes through the echo
+  dry = audio.createGain(); dry.gain.value = 0.8; dry.connect(audio.destination);  // drums stay crisp
+  modeName = name; stepIdx = 0; nextTime = audio.currentTime + 0.15;
+  const stepDur = 60 / BPM[name] / 2;
+  // Schedule notes slightly ahead of time so the rhythm stays perfectly steady
+  modeTimer = setInterval(() => {
+    while (nextTime < audio.currentTime + 0.6) { scheduleStep(name, stepIdx++, nextTime); nextTime += stepDur; }
+  }, 100);
+  modeBtns[name].classList.add("on");
+  modeBtns[name].textContent = STOP[name];
+  document.getElementById("hint").style.opacity = 0;
+}
+
+modeBtns.focus.addEventListener("click", () => startMode("focus"));
+modeBtns.relax.addEventListener("click", () => startMode("relax"));
+</script>
+</body>
+</html>
